@@ -31,9 +31,9 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y unzip wget zip
+          sudo apt-get install -y unzip wget zip python3
 
-      - name: Extract project ZIP
+      - name: Extract ZIP project
         shell: bash
         run: |
           set -e
@@ -41,7 +41,7 @@ jobs:
           ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" | head -n 1)
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: ZIP archive not found!"
+            echo "ERROR: ZIP not found!"
             exit 1
           fi
 
@@ -89,34 +89,26 @@ jobs:
 
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
 
-          if [ ! -d "$SDK" ]; then
-            echo "ERROR: Android SDK not found!"
-            exit 1
-          fi
+          test -d "$SDK"
 
           SDKMANAGER=$(find "$SDK/cmdline-tools" \
             -type f -name sdkmanager 2>/dev/null \
             | sort -V | tail -n 1)
 
-          if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager not found!"
-            exit 1
-          fi
+          test -n "$SDKMANAGER"
 
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
 
-          echo "Android SDK: $SDK"
-          echo "SDK Manager: $SDKMANAGER"
+          echo "SDK: $SDK"
+          echo "Manager: $SDKMANAGER"
 
       - name: Accept Android licenses
         run: |
-          set +o pipefail
           yes | "$SDKMANAGER" \
             --sdk_root="$ANDROID_HOME" \
             --licenses || true
-          set -o pipefail
 
       - name: Install Android SDK packages
         run: |
@@ -136,22 +128,20 @@ jobs:
         run: |
           set -e
 
-          test -d "$ANDROID_HOME/platform-tools"
+          test -f "$ANDROID_HOME/platform-tools/adb"
           test -d "$ANDROID_HOME/platforms/android-34"
           test -d "$ANDROID_HOME/build-tools/34.0.0"
           test -d "$ANDROID_HOME/ndk/23.2.8568313"
           test -d "$ANDROID_HOME/cmake/3.10.2.4988404"
 
-          echo "Android SDK ready!"
+          echo "Android SDK verified!"
 
-      - name: Create Android Debug Keystore
+      - name: Create Debug Keystore
         run: |
           set -e
 
           keytool -genkeypair \
-            -v \
             -keystore "$RUNNER_TEMP/debug.keystore" \
-            -storetype JKS \
             -storepass android \
             -alias androiddebugkey \
             -keypass android \
@@ -160,11 +150,7 @@ jobs:
             -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
-          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PATH=$RUNNER_TEMP/debug.keystore" >> "$GITHUB_ENV"
-          echo "GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey" >> "$GITHUB_ENV"
-          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android" >> "$GITHUB_ENV"
-
-          echo "Debug Keystore created!"
+          echo "KEYSTORE=$RUNNER_TEMP/debug.keystore" >> "$GITHUB_ENV"
 
       - name: Install Godot Export Templates
         run: |
@@ -186,13 +172,70 @@ jobs:
             -type d -name templates | head -n 1)
 
           if [ -z "$TEMPLATE_DIR" ]; then
-            echo "ERROR: Templates not found!"
+            echo "ERROR: Template directory missing!"
             exit 1
           fi
 
           cp -r "$TEMPLATE_DIR"/* "$DEST/"
 
-          echo "Godot templates installed!"
+          echo "Installed templates:"
+          ls -lah "$DEST"
+
+          test -f "$DEST/android_debug.apk"
+          test -f "$DEST/android_release.apk"
+
+      - name: Fix Godot Project Settings
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          project = Path(os.environ["PROJECT_DIR"])
+          config = project / "project.godot"
+
+          if not config.exists():
+              raise SystemExit("project.godot missing")
+
+          lines = config.read_text(encoding="utf-8").splitlines()
+
+          section = "[rendering]"
+          key = "textures/vram_compression/import_etc2_astc"
+
+          start = next(
+              (i for i, line in enumerate(lines) if line.strip() == section),
+              None
+          )
+
+          if start is None:
+              lines.extend(["", section, f"{key}=true"])
+          else:
+              end = next(
+                  (
+                      i for i in range(start + 1, len(lines))
+                      if lines[i].strip().startswith("[")
+                  ),
+                  len(lines)
+              )
+
+              found = False
+
+              for i in range(start + 1, end):
+                  if lines[i].strip().startswith(key + "="):
+                      lines[i] = f"{key}=true"
+                      found = True
+                      break
+
+              if not found:
+                  lines.insert(start + 1, f"{key}=true")
+
+          config.write_text(
+              "\n".join(lines) + "\n",
+              encoding="utf-8"
+          )
+
+          print("ETC2/ASTC texture compression enabled.")
+          print("Updated:", config)
+          PY
 
       - name: Configure Godot Android paths
         run: |
@@ -206,35 +249,86 @@ jobs:
           export/android/java_sdk_path = "$JAVA_HOME"
           EOF
 
-      - name: Import Godot project
+      - name: Configure Android Export Preset
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          project = Path(os.environ["PROJECT_DIR"])
+          preset = project / "export_presets.cfg"
+
+          if not preset.exists():
+              raise SystemExit("export_presets.cfg missing")
+
+          text = preset.read_text(encoding="utf-8")
+
+          if 'name="Android"' not in text:
+              raise SystemExit("Android preset missing")
+
+          section = "[preset.0.options]"
+          if section not in text:
+              raise SystemExit("Android options section missing")
+
+          values = {
+              "keystore/debug": os.environ["KEYSTORE"],
+              "keystore/debug_user": "androiddebugkey",
+              "keystore/debug_password": "android",
+              "package/signed": "true",
+          }
+
+          lines = text.splitlines()
+          start = lines.index(section)
+
+          end = next(
+              (i for i in range(start + 1, len(lines))
+               if lines[i].startswith("[")),
+              len(lines)
+          )
+
+          for key, value in values.items():
+              replacement = f'{key}="{value}"'
+              found = False
+
+              for i in range(start + 1, end):
+                  if lines[i].startswith(key + "="):
+                      lines[i] = replacement
+                      found = True
+                      break
+
+              if not found:
+                  lines.insert(end, replacement)
+                  end += 1
+
+          preset.write_text(
+              "\n".join(lines) + "\n",
+              encoding="utf-8"
+          )
+
+          print("Android preset updated.")
+          PY
+
+      - name: Verify project configuration
+        run: |
+          echo "Checking ETC2/ASTC:"
+          grep "import_etc2_astc" "$PROJECT_DIR/project.godot"
+
+          echo "Checking Android preset:"
+          grep -E 'keystore/debug|package/signed' \
+            "$PROJECT_DIR/export_presets.cfg"
+
+      - name: Import Godot Project
         run: |
           godot --headless \
             --editor \
             --path "$PROJECT_DIR" \
             --quit
 
-      - name: Verify Android Export Preset
+      - name: Export Android APK
         run: |
           set -e
 
-          PRESET="$PROJECT_DIR/export_presets.cfg"
-
-          if [ ! -f "$PRESET" ]; then
-            echo "ERROR: export_presets.cfg missing!"
-            exit 1
-          fi
-
-          grep -q 'name="Android"' "$PRESET"
-
-          grep -q 'package/signed=true' "$PRESET"
-
-          echo "Android preset verified!"
-
-      - name: Export PROJECT ARMATA APK
-        run: |
-          set -e
-
-          mkdir -p "$GITHUB_WORKSPACE/build"
+          mkdir -p build
 
           godot --headless \
             --verbose \
@@ -242,16 +336,13 @@ jobs:
             --export-debug "Android" \
             "$GITHUB_WORKSPACE/build/PROJECT_ARMATA.apk"
 
-          if [ ! -s "$GITHUB_WORKSPACE/build/PROJECT_ARMATA.apk" ]; then
-            echo "ERROR: APK was not created!"
+          if [ ! -s build/PROJECT_ARMATA.apk ]; then
+            echo "APK export failed!"
             exit 1
           fi
 
-          echo "================================"
-          echo "PROJECT ARMATA BUILD SUCCESS!"
-          echo "================================"
-
-          ls -lh "$GITHUB_WORKSPACE/build/PROJECT_ARMATA.apk"
+          echo "PROJECT ARMATA APK CREATED!"
+          ls -lh build/PROJECT_ARMATA.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
