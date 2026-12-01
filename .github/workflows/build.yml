@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    name: Build PROJECT ARMATA APK
+    name: Build PROJECT ARMATA
     runs-on: ubuntu-22.04
 
     steps:
@@ -27,11 +27,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Verify Java
-        run: |
-          java -version
-          echo "JAVA_HOME=$JAVA_HOME"
 
       - name: Install dependencies
         run: |
@@ -50,6 +45,8 @@ jobs:
             exit 1
           fi
 
+          echo "Archive: $ZIP_FILE"
+
           mkdir -p extracted
           unzip -o "$ZIP_FILE" -d extracted
 
@@ -65,43 +62,126 @@ jobs:
 
           echo "Project: $PROJECT_DIR"
 
-      - name: Install Godot 4
+      - name: Install Godot 4.4.1
         run: |
-          GODOT_VERSION="4.4.1"
+          set -e
+
+          VERSION="4.4.1"
 
           wget -q \
-            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip" \
+            "https://github.com/godotengine/godot/releases/download/${VERSION}-stable/Godot_v${VERSION}-stable_linux.x86_64.zip" \
             -O godot.zip
 
           unzip -o godot.zip -d godot-bin
 
-          GODOT=$(find godot-bin -type f -name "Godot_v*linux.x86_64" | head -n 1)
+          GODOT=$(find godot-bin -type f \
+            -name "Godot_v*linux.x86_64" | head -n 1)
+
+          test -n "$GODOT"
 
           chmod +x "$GODOT"
           sudo mv "$GODOT" /usr/local/bin/godot
 
           godot --version
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: |
-            platform-tools
-            cmdline-tools;latest
-            platforms;android-35
-            build-tools;35.0.0
+      # Use the SDK already installed on GitHub Runner.
+      # Do not use android-actions/setup-android.
 
-      - name: Configure Android SDK
+      - name: Locate Android SDK
+        shell: bash
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          set -e
 
-          sdkmanager --licenses </dev/null || true
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
 
-          echo "Android SDK: $ANDROID_HOME"
-          echo "Java SDK: $JAVA_HOME"
+          if [ ! -d "$SDK" ]; then
+            echo "ERROR: Android SDK directory not found!"
+            exit 1
+          fi
 
-      - name: Configure Godot Android paths
+          SDKMANAGER=$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager 2>/dev/null \
+            | sort -V | tail -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found!"
+            find "$SDK" -maxdepth 4 -type f -name sdkmanager
+            exit 1
+          fi
+
+          chmod +x "$SDKMANAGER"
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+
+          echo "Android SDK: $SDK"
+          echo "SDK Manager: $SDKMANAGER"
+
+      - name: Verify Android tools
+        run: |
+          java -version
+          "$SDKMANAGER" --version
+          adb version || true
+
+      - name: Accept Android licenses
+        shell: bash
+        run: |
+          set +o pipefail
+
+          yes | "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
+            --licenses
+
+          true
+
+      - name: Install Android packages
+        run: |
+          set -e
+
+          "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
+            --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Verify Android SDK
+        run: |
+          test -d "$ANDROID_HOME/platform-tools"
+          test -d "$ANDROID_HOME/platforms/android-35"
+          test -d "$ANDROID_HOME/build-tools/35.0.0"
+
+          echo "Android SDK installed successfully!"
+
+      - name: Install Godot Export Templates
+        run: |
+          set -e
+
+          VERSION="4.4.1"
+
+          wget -q \
+            "https://github.com/godotengine/godot/releases/download/${VERSION}-stable/Godot_v${VERSION}-stable_export_templates.tpz" \
+            -O templates.tpz
+
+          mkdir -p "$HOME/.local/share/godot/export_templates/${VERSION}.stable"
+
+          unzip -o templates.tpz -d templates-temp
+
+          TEMPLATE_DIR=$(find templates-temp \
+            -type d -name templates | head -n 1)
+
+          if [ -z "$TEMPLATE_DIR" ]; then
+            echo "ERROR: Export templates not found!"
+            exit 1
+          fi
+
+          cp -r "$TEMPLATE_DIR"/* \
+            "$HOME/.local/share/godot/export_templates/${VERSION}.stable/"
+
+          echo "Export templates ready!"
+
+      - name: Configure Godot Android SDK
         run: |
           mkdir -p "$HOME/.config/godot"
 
@@ -115,32 +195,10 @@ jobs:
 
           cat "$HOME/.config/godot/editor_settings-4.tres"
 
-      - name: Install Godot Export Templates
-        run: |
-          GODOT_VERSION="4.4.1"
-
-          wget -q \
-            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_export_templates.tpz" \
-            -O templates.tpz
-
-          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
-
-          unzip -o templates.tpz -d templates-temp
-
-          TEMPLATE_DIR=$(find templates-temp -type d -name "templates" | head -n 1)
-
-          if [ -z "$TEMPLATE_DIR" ]; then
-            echo "ERROR: Export templates not found!"
-            exit 1
-          fi
-
-          cp -r "$TEMPLATE_DIR"/* \
-            "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable/"
-
-          echo "Export templates installed."
-
       - name: Import Godot project
         run: |
+          set -e
+
           godot --headless \
             --editor \
             --path "$PROJECT_DIR" \
@@ -148,34 +206,41 @@ jobs:
 
       - name: Check Android preset
         run: |
-          if [ ! -f "$PROJECT_DIR/export_presets.cfg" ]; then
+          set -e
+
+          PRESET="$PROJECT_DIR/export_presets.cfg"
+
+          if [ ! -f "$PRESET" ]; then
             echo "ERROR: export_presets.cfg missing!"
             exit 1
           fi
 
-          if ! grep -q 'name="Android"' "$PROJECT_DIR/export_presets.cfg"; then
-            echo "ERROR: Android preset not found!"
-            cat "$PROJECT_DIR/export_presets.cfg"
+          if ! grep -q 'name="Android"' "$PRESET"; then
+            echo "ERROR: Android export preset missing!"
+            cat "$PRESET"
             exit 1
           fi
 
-          echo "Android preset found."
+          echo "Android preset found!"
 
-      - name: Export Android APK
+      - name: Build Android APK
         run: |
+          set -e
+
           mkdir -p "$GITHUB_WORKSPACE/build"
 
-          godot --verbose --headless \
+          godot --headless \
+            --verbose \
             --path "$PROJECT_DIR" \
             --export-debug "Android" \
             "$GITHUB_WORKSPACE/build/PROJECT_ARMATA.apk"
 
           if [ ! -s "$GITHUB_WORKSPACE/build/PROJECT_ARMATA.apk" ]; then
-            echo "ERROR: APK was not created!"
+            echo "ERROR: APK was not generated!"
             exit 1
           fi
 
-          echo "APK successfully created:"
+          echo "APK BUILD SUCCESS!"
           ls -lh "$GITHUB_WORKSPACE/build/PROJECT_ARMATA.apk"
 
       - name: Upload APK
