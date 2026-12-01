@@ -1,0 +1,72 @@
+name: Unpack ZIP into Repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Path to ZIP archive in repository"
+        required: true
+        default: "project.zip"
+
+permissions:
+  contents: write
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract ZIP
+        env:
+          ZIP_PATH: ${{ inputs.zip_path }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import zipfile
+          from pathlib import Path
+
+          archive = Path(os.environ["ZIP_PATH"])
+
+          if not archive.is_file():
+              raise SystemExit(f"ZIP not found: {archive}")
+
+          root = Path.cwd().resolve()
+
+          with zipfile.ZipFile(archive) as z:
+              for item in z.infolist():
+                  name = item.filename.replace("\\", "/")
+                  target = (root / name).resolve()
+
+                  if not target.is_relative_to(root):
+                      raise SystemExit(f"Unsafe ZIP path: {name}")
+
+                  if ".git" in Path(name).parts:
+                      raise SystemExit(f"Blocked path: {name}")
+
+                  if item.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with z.open(item) as src, open(target, "wb") as dst:
+                          dst.write(src.read())
+
+          print("ZIP successfully extracted!")
+          PY
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Extract ZIP archive into repository"
+          git push
