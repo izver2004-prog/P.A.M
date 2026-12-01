@@ -4,8 +4,7 @@ name: PROJECT ARMATA - Android APK Build
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
+    branches: [main]
     paths:
       - '*.zip'
       - '.github/workflows/build.yml'
@@ -15,11 +14,11 @@ permissions:
 
 jobs:
   build:
-    name: Build PROJECT ARMATA
+    name: Build PROJECT ARMATA APK
     runs-on: ubuntu-22.04
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup Java 17
@@ -33,7 +32,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y unzip wget zip
 
-      - name: Find and extract ZIP
+      - name: Extract project ZIP
         shell: bash
         run: |
           set -e
@@ -45,8 +44,6 @@ jobs:
             exit 1
           fi
 
-          echo "Archive: $ZIP_FILE"
-
           mkdir -p extracted
           unzip -o "$ZIP_FILE" -d extracted
 
@@ -57,10 +54,7 @@ jobs:
             exit 1
           fi
 
-          PROJECT_DIR=$(dirname "$PROJECT_FILE")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-          echo "Project: $PROJECT_DIR"
+          echo "PROJECT_DIR=$(dirname "$PROJECT_FILE")" >> "$GITHUB_ENV"
 
       - name: Install Godot 4.4.1
         run: |
@@ -84,55 +78,47 @@ jobs:
 
           godot --version
 
-      # Use the SDK already installed on GitHub Runner.
-      # Do not use android-actions/setup-android.
-
       - name: Locate Android SDK
-        shell: bash
         run: |
           set -e
 
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
 
           if [ ! -d "$SDK" ]; then
-            echo "ERROR: Android SDK directory not found!"
+            echo "ERROR: Android SDK not found!"
             exit 1
           fi
 
-          SDKMANAGER=$(find "$SDK/cmdline-tools" \
-            -type f -name sdkmanager 2>/dev/null \
-            | sort -V | tail -n 1)
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
 
-          if [ -z "$SDKMANAGER" ]; then
+          if [ ! -f "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$SDK/cmdline-tools" \
+              -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)
+          fi
+
+          if [ -z "$SDKMANAGER" ] || [ ! -f "$SDKMANAGER" ]; then
             echo "ERROR: sdkmanager not found!"
-            find "$SDK" -maxdepth 4 -type f -name sdkmanager
             exit 1
           fi
-
-          chmod +x "$SDKMANAGER"
 
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
 
-          echo "Android SDK: $SDK"
+          echo "SDK: $SDK"
           echo "SDK Manager: $SDKMANAGER"
 
-      - name: Verify Android tools
+      - name: Verify Android SDK
         run: |
           java -version
           "$SDKMANAGER" --version
-          adb version || true
 
       - name: Accept Android licenses
-        shell: bash
         run: |
-          set +o pipefail
-
+          set +e
           yes | "$SDKMANAGER" \
             --sdk_root="$ANDROID_HOME" \
             --licenses
-
           true
 
       - name: Install Android packages
@@ -146,13 +132,13 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-      - name: Verify Android SDK
+      - name: Verify Android packages
         run: |
           test -d "$ANDROID_HOME/platform-tools"
           test -d "$ANDROID_HOME/platforms/android-35"
           test -d "$ANDROID_HOME/build-tools/35.0.0"
 
-          echo "Android SDK installed successfully!"
+          echo "Android SDK ready!"
 
       - name: Install Godot Export Templates
         run: |
@@ -164,24 +150,22 @@ jobs:
             "https://github.com/godotengine/godot/releases/download/${VERSION}-stable/Godot_v${VERSION}-stable_export_templates.tpz" \
             -O templates.tpz
 
-          mkdir -p "$HOME/.local/share/godot/export_templates/${VERSION}.stable"
+          DEST="$HOME/.local/share/godot/export_templates/${VERSION}.stable"
 
+          mkdir -p "$DEST"
           unzip -o templates.tpz -d templates-temp
 
           TEMPLATE_DIR=$(find templates-temp \
             -type d -name templates | head -n 1)
 
           if [ -z "$TEMPLATE_DIR" ]; then
-            echo "ERROR: Export templates not found!"
+            echo "ERROR: Templates not found!"
             exit 1
           fi
 
-          cp -r "$TEMPLATE_DIR"/* \
-            "$HOME/.local/share/godot/export_templates/${VERSION}.stable/"
+          cp -r "$TEMPLATE_DIR"/* "$DEST/"
 
-          echo "Export templates ready!"
-
-      - name: Configure Godot Android SDK
+      - name: Configure Godot
         run: |
           mkdir -p "$HOME/.config/godot"
 
@@ -193,21 +177,15 @@ jobs:
           export/android/java_sdk_path = "$JAVA_HOME"
           EOF
 
-          cat "$HOME/.config/godot/editor_settings-4.tres"
-
-      - name: Import Godot project
+      - name: Import project
         run: |
-          set -e
-
           godot --headless \
             --editor \
             --path "$PROJECT_DIR" \
             --quit
 
-      - name: Check Android preset
+      - name: Verify Android preset
         run: |
-          set -e
-
           PRESET="$PROJECT_DIR/export_presets.cfg"
 
           if [ ! -f "$PRESET" ]; then
@@ -216,18 +194,16 @@ jobs:
           fi
 
           if ! grep -q 'name="Android"' "$PRESET"; then
-            echo "ERROR: Android export preset missing!"
+            echo "ERROR: Android preset missing!"
             cat "$PRESET"
             exit 1
           fi
 
-          echo "Android preset found!"
-
-      - name: Build Android APK
+      - name: Export APK
         run: |
           set -e
 
-          mkdir -p "$GITHUB_WORKSPACE/build"
+          mkdir -p build
 
           godot --headless \
             --verbose \
@@ -235,13 +211,9 @@ jobs:
             --export-debug "Android" \
             "$GITHUB_WORKSPACE/build/PROJECT_ARMATA.apk"
 
-          if [ ! -s "$GITHUB_WORKSPACE/build/PROJECT_ARMATA.apk" ]; then
-            echo "ERROR: APK was not generated!"
-            exit 1
-          fi
+          test -s build/PROJECT_ARMATA.apk
 
-          echo "APK BUILD SUCCESS!"
-          ls -lh "$GITHUB_WORKSPACE/build/PROJECT_ARMATA.apk"
+          ls -lh build/PROJECT_ARMATA.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
